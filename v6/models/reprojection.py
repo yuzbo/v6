@@ -228,9 +228,18 @@ def propagate_si_with_stm(
     return x, phi
 
 
-def propagate_reference_jet(center_si, factor_si, dt_sec, *, ledger=None):
+def propagate_reference_jet(
+    center_si,
+    factor_si,
+    dt_sec,
+    *,
+    max_substep_sec: float = MAX_SUBSTEP_SEC,
+    ledger=None,
+):
     """One physical RK4 trajectory with first/second variations w.r.t. six chart coordinates."""
-    steps = int(math.ceil(abs(dt_sec) / MAX_SUBSTEP_SEC))
+    if not math.isfinite(max_substep_sec) or max_substep_sec <= 0.0:
+        raise ValueError("max_substep_sec must be finite and positive")
+    steps = int(math.ceil(abs(dt_sec) / float(max_substep_sec)))
     second = center_si.new_zeros((6, 6, 6))
     if not steps:
         return center_si, factor_si, second

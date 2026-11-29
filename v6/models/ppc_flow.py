@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Any, Sequence
 
 import torch
 from torch import Tensor, nn
@@ -16,7 +17,12 @@ from .diffusion_orbit import (
     build_diagonal_los_prior_covariance,
     safe_cholesky_spd,
 )
-from .posterior_warp import ConditionalOrbitWarp, WarpedOrbitPosterior, standard_normal_log_prob
+from .posterior_warp import (
+    ConditionalOrbitWarp,
+    ContinuousRayPrior,
+    WarpedOrbitPosterior,
+    standard_normal_log_prob,
+)
 from .reprojection import (
     ComputeLedger,
     RunningLOSNoise,
@@ -224,6 +230,42 @@ class PPCTrack:
     generator: torch.Generator
     ledger: ComputeLedger
     count: int = 0
+    initial_ray_prior: ContinuousRayPrior | None = None
+    initial_obs_ray: Tensor | None = None
+    initial_obs_epoch: float | None = None
+
+
+@dataclass(frozen=True)
+class HistoricalPosteriorQuery:
+    """Strictly read-only delayed smoothed posterior readout with explicit (query, cutoff) epochs."""
+
+    query_time_sec: float
+    info_cutoff_time_sec: float
+    mean: Tensor
+    covariance: Tensor
+    interval: Tensor
+    used_mode: str
+    quadratic_flip_count: int
+
+
+@dataclass(frozen=True)
+class WindowBoundarySnapshot:
+    """Uncontaminated left-boundary prior q_{b|b} frozen strictly before window observations."""
+
+    epoch: float
+    posterior: WarpedOrbitPosterior
+    consumed_count: int = 0
+
+
+@dataclass(frozen=True)
+class WindowObservationRecord:
+    """Causal observation and frozen pre-update emission model for zero-double-counting calibration."""
+
+    epoch: float
+    station_state_si: Tensor
+    emission: SphericalLOS
+    measured: Tensor
+    arrival_index: int | None = None
 
 
 class PPCOrbitFilter(FrameOrbitFilter):
@@ -321,6 +363,72 @@ class PPCOrbitFilter(FrameOrbitFilter):
             ComputeLedger(),
         )
 
+    def start_track_from_ray(
+        self,
+        first_time_sec: float,
+        first_observed_los: Tensor,
+        first_station_state_si: Tensor,
+        *,
+        rho_median_m: float = 3.0e6,
+        log_rho_std: float = 0.7,
+        angle_std_rad: float = 5.0e-4,
+        exact_ray_base: bool = True,
+        station_id: int | None = None,
+        station_id_reliable: bool | None = None,
+        seed: int = 20261028,
+    ) -> PPCTrack:
+        """Initialize a continuous single-posterior track from a single LOS ray without external Gauss-LS B0.
+
+        By default (exact_ray_base=True), attaches ContinuousRayPrior directly as the exact invertible
+        base chart of track.posterior (preserving 100% positive slant range, bound energy E < 0, and
+        heavy log-range tail without Gaussianization leakage). Consumes this first LOS arrival once
+        (count=1) and prevents re-assimilating the identical first LOS at the same epoch.
+        """
+        t0 = float(first_time_sec)
+        if not math.isfinite(t0):
+            raise ValueError("Expected a finite initial epoch")
+        obs = torch.as_tensor(first_observed_los).to(self.nodes)
+        station = torch.as_tensor(first_station_state_si).to(self.nodes)
+        if (
+            obs.shape != (3,)
+            or not bool(torch.isfinite(obs).all())
+            or float(obs.norm().item()) <= 0.0
+        ):
+            raise ValueError("Expected finite non-zero 3D observed LOS")
+        if station.ndim != 1 or station.shape[0] < 3 or not bool(torch.isfinite(station[:3]).all()):
+            raise ValueError("Expected finite station state with >=3 position entries")
+        u0 = F.normalize(obs.detach(), dim=0)
+        ray_prior = ContinuousRayPrior(
+            station_pos_si=station[:3].detach().clone(),
+            obs_ray=u0,
+            rho_median_m=rho_median_m,
+            log_rho_std=log_rho_std,
+            angle_std_rad=angle_std_rad,
+        )
+        posterior = ray_prior.to_warped_posterior(
+            self.warp, nodes=self.nodes, exact_ray_base=exact_ray_base
+        )
+        noise = RunningLOSNoise()
+        noise.observe(
+            t0,
+            obs.detach().cpu().numpy(),
+            station.detach().cpu().numpy(),
+            station_id,
+            station_id_reliable,
+        )
+        return PPCTrack(
+            t0,
+            posterior,
+            obs.new_zeros(3),
+            noise,
+            torch.Generator(device=obs.device).manual_seed(seed),
+            ComputeLedger(),
+            count=1,
+            initial_ray_prior=ray_prior,
+            initial_obs_ray=u0,
+            initial_obs_epoch=t0,
+        )
+
     def _project(self, reference, source, target, base_weights, weights, geometry, ordering, want_teacher):
         if self.estimator == "gaussian":
             # Same integration budget and likelihood, projected back onto one Gaussian.
@@ -371,6 +479,25 @@ class PPCOrbitFilter(FrameOrbitFilter):
             return posterior, None
         with torch.no_grad():
             scale = posterior.scale
+            if posterior.ray_prior is not None:
+                # Exact nonlinear pushforward of the heavy-tail bound ray prior before entering the affine+warp chart.
+                x0, _ = posterior.transform(self.nodes)
+                x1, _ = propagate_si_with_stm(x0, dt, compute_stm=False, ledger=ledger)
+                if not bool(torch.isfinite(x1).all()):
+                    raise FloatingPointError("Non-finite ray-prior propagation")
+                mean1 = x1.mean(0)
+                offsets = (x1 - mean1) / scale
+                cov1 = offsets.T @ offsets / float(len(x1))
+                root1 = safe_cholesky_spd(cov1)
+                ref1 = WarpedOrbitPosterior(mean1, root1, posterior.shape, self.warp)
+                if self.estimator == "qr":
+                    return ref1, None
+                source = self.nodes
+                target = ref1.standardize(x1)
+                uniform = source.new_full((len(source),), 1.0 / len(source))
+                geometry = source.new_zeros(14)
+                ordering = F.normalize(root1[:3].T @ F.normalize(mean1[:3], dim=0), dim=0)
+                return self._project(ref1, source, target, uniform, uniform, geometry, ordering, want_teacher)
             if self.estimator == "qr":
                 center, phi = propagate_si_with_stm(posterior.center, dt, compute_stm=True, ledger=ledger)
                 root = (phi * scale[None, :] / scale[:, None]) @ posterior.root
@@ -405,6 +532,23 @@ class PPCOrbitFilter(FrameOrbitFilter):
         position_only=False,
     ):
         """One likelihood power. H and innovation are whitened and use D-scaled state increments."""
+        if prior.ray_prior is not None:
+            # Transition exact ray-prior chart cleanly into affine+warp representation on zero-dt assimilation.
+            with torch.no_grad():
+                x0, _ = prior.transform(self.nodes)
+                ref0 = WarpedOrbitPosterior(prior.center, prior.root, prior.shape, self.warp)
+                if self.estimator == "qr":
+                    prior = ref0
+                else:
+                    unif = self.nodes.new_full((len(self.nodes),), 1.0 / len(self.nodes))
+                    ord0 = (
+                        ordering
+                        if ordering is not None
+                        else F.normalize(ref0.root[:3].T @ F.normalize(ref0.center[:3], dim=0), dim=0)
+                    )
+                    prior, _ = self._project(
+                        ref0, self.nodes, ref0.standardize(x0), unif, unif, self.nodes.new_zeros(14), ord0, False
+                    )
         with torch.no_grad():
             reference = qr_reference(prior, H, innovation, power)
             if self.estimator == "qr":
@@ -468,8 +612,417 @@ class PPCOrbitFilter(FrameOrbitFilter):
         quantiles = torch.quantile(values, values.new_tensor([(1 - mass) / 2, (1 + mass) / 2]), dim=0)
         return dict(mean=mean, covariance=offsets.T @ offsets / len(values), interval=quantiles)
 
+    @torch.no_grad()
+    def query_historical_log_prob(
+        self,
+        track: PPCTrack,
+        query_time_sec: float,
+        states_si: Tensor,
+        *,
+        max_substep_sec: float = 5.0,
+    ) -> Tensor:
+        """Read-only delayed smoothed log-density under the discrete forward map at query_time_sec <= track.epoch.
+
+        Evaluates log q_k(F_{k<-j}(x_j)) + log|det D F_{k<-j}(x_j)| without mutating track state,
+        noise statistics, compute ledger, or RNG stream. Rejects non-positive/non-finite Jacobian
+        determinants with -inf.
+        """
+        t_q = float(query_time_sec)
+        if not math.isfinite(t_q) or t_q > track.epoch:
+            raise ValueError("Historical query epoch must be finite and <= track.epoch")
+        if not math.isfinite(max_substep_sec) or max_substep_sec <= 0.0:
+            raise ValueError("max_substep_sec must be finite and positive")
+        x = torch.as_tensor(states_si).to(self.nodes)
+        dt_fwd = track.epoch - t_q
+        if dt_fwd == 0.0:
+            return track.posterior.log_prob(x)
+        x_fwd, F_stm = propagate_si_with_stm(
+            x, dt_fwd, compute_stm=True, max_substep_sec=max_substep_sec
+        )
+        assert F_stm is not None
+        sign, logdet = torch.linalg.slogdet(F_stm)
+        valid = torch.isfinite(x_fwd).all(dim=-1) & (sign > 0) & torch.isfinite(logdet)
+        lp = track.posterior.log_prob(torch.where(valid.unsqueeze(-1), x_fwd, track.posterior.center))
+        return torch.where(valid, lp + logdet, torch.full_like(logdet, -torch.inf))
+
+    @torch.no_grad()
+    def query_historical_moments(
+        self,
+        track: PPCTrack,
+        query_time_sec: float,
+        *,
+        mode: str = "exact",
+        mass: float = 0.9,
+        max_substep_sec: float = 5.0,
+    ) -> HistoricalPosteriorQuery:
+        """Read-only delayed smoothed posterior moments at query_time_sec <= track.epoch.
+
+        Modes:
+          - 'exact' (default): vectorized nonlinear backward RK4 transport G_{j|k}(z) = F_{j<-k}(G_k(z))
+            on temporary Sobol nodes (faster than 2nd-order jet in FP64 CPU benchmarks and free of
+            polynomial truncation or orientation-flip artifacts).
+          - 'jet'  : optional single-reference 2nd-order backward jet on temporary Sobol nodes.
+          - 'auto' : runs 2nd-order jet with strict orientation/finiteness guard; falls back to
+                     nonlinear backward RK4 if any node flips orientation, is singular, or is non-finite.
+        Strictly read-only: preserves track posterior, RNG state, noise stats, and ledger bitwise.
+        """
+        t_q = float(query_time_sec)
+        if not math.isfinite(t_q) or t_q > track.epoch:
+            raise ValueError("Historical query epoch must be finite and <= track.epoch")
+        if not 0.0 < mass < 1.0:
+            raise ValueError("Interval mass must be between zero and one")
+        if not math.isfinite(max_substep_sec) or max_substep_sec <= 0.0:
+            raise ValueError("max_substep_sec must be finite and positive")
+        if mode not in ("exact", "jet", "auto"):
+            raise ValueError("mode must be one of 'exact', 'jet', 'auto'")
+
+        dt = track.epoch - t_q
+        law = track.posterior
+        if dt == 0.0:
+            rd = self.readout(law, mass=mass)
+            return HistoricalPosteriorQuery(
+                query_time_sec=t_q,
+                info_cutoff_time_sec=track.epoch,
+                mean=rd["mean"],
+                covariance=rd["covariance"],
+                interval=rd["interval"],
+                used_mode="current",
+                quadratic_flip_count=0,
+            )
+
+        flip_count = 0
+        nonfinite_jet = False
+        if mode in ("auto", "jet") and law.ray_prior is None:
+            c_back, J_back, S_back = propagate_reference_jet(
+                law.center,
+                law.scale[:, None] * law.root,
+                -dt,
+                max_substep_sec=max_substep_sec,
+            )
+            u, _ = law.warp.map(self.nodes, law.shape)
+            deriv = J_back[None] + torch.einsum("ijk,nk->nij", S_back, u)
+            j_sign, j_ld = torch.linalg.slogdet(J_back)
+            d_sign, d_ld = torch.linalg.slogdet(deriv)
+            bad_orient = (
+                (d_sign * j_sign <= 0)
+                | (~torch.isfinite(d_ld))
+                | (~torch.isfinite(j_ld))
+            )
+            flip_count = int(bad_orient.sum().item())
+            y_jet = c_back + u @ J_back.T + 0.5 * torch.einsum("ijk,nj,nk->ni", S_back, u, u)
+            nonfinite_jet = not bool(torch.isfinite(y_jet).all())
+            if mode == "jet" or (flip_count == 0 and not nonfinite_jet):
+                if nonfinite_jet:
+                    raise FloatingPointError("Non-finite 2nd-order backward jet historical moments")
+                mean = y_jet.mean(0)
+                offsets = y_jet - mean
+                cov = offsets.T @ offsets / float(len(y_jet))
+                if not bool(torch.isfinite(mean).all() & torch.isfinite(cov).all()):
+                    raise FloatingPointError("Non-finite historical jet statistics")
+                interval = torch.quantile(
+                    y_jet, y_jet.new_tensor([(1.0 - mass) / 2.0, (1.0 + mass) / 2.0]), dim=0
+                )
+                return HistoricalPosteriorQuery(
+                    query_time_sec=t_q,
+                    info_cutoff_time_sec=track.epoch,
+                    mean=mean,
+                    covariance=cov,
+                    interval=interval,
+                    used_mode="jet",
+                    quadratic_flip_count=flip_count,
+                )
+
+        x_k, _ = law.transform(self.nodes)
+        y_exact, _ = propagate_si_with_stm(
+            x_k, -dt, compute_stm=False, max_substep_sec=max_substep_sec
+        )
+        if not bool(torch.isfinite(y_exact).all()):
+            raise FloatingPointError("Non-finite nonlinear backward RK4 states in historical query")
+        mean = y_exact.mean(0)
+        offsets = y_exact - mean
+        cov = offsets.T @ offsets / float(len(y_exact))
+        if not bool(torch.isfinite(mean).all() & torch.isfinite(cov).all()):
+            raise FloatingPointError("Non-finite nonlinear historical moments")
+        interval = torch.quantile(
+            y_exact, y_exact.new_tensor([(1.0 - mass) / 2.0, (1.0 + mass) / 2.0]), dim=0
+        )
+        if mode == "auto":
+            if flip_count > 0:
+                used = "exact_fallback"
+            elif nonfinite_jet:
+                used = "exact_fallback_nonfinite"
+            else:
+                used = "exact"
+        else:
+            used = "exact"
+        return HistoricalPosteriorQuery(
+            query_time_sec=t_q,
+            info_cutoff_time_sec=track.epoch,
+            mean=mean,
+            covariance=cov,
+            interval=interval,
+            used_mode=used,
+            quadratic_flip_count=flip_count,
+        )
+
+    @torch.no_grad()
+    def snapshot_window_boundary(self, track: PPCTrack) -> WindowBoundarySnapshot:
+        """Freeze uncontaminated left-boundary prior q_{b|b} strictly prior to subsequent window LOS."""
+        return WindowBoundarySnapshot(
+            epoch=float(track.epoch),
+            posterior=track.posterior.detached(),
+            consumed_count=int(track.count),
+        )
+
+    @torch.no_grad()
+    def calibrate_window_from_boundary(
+        self,
+        boundary: WindowBoundarySnapshot,
+        coarse_posterior: WarpedOrbitPosterior,
+        coarse_epoch: float,
+        window_records: Sequence[WindowObservationRecord],
+        *,
+        project_to_spline: bool = True,
+        min_ess_for_projection: float = 2.0,
+        max_substep_sec: float = 5.0,
+    ) -> dict[str, Any]:
+        """Zero-double-counting left-boundary window calibration with balanced defensive mixture proposal.
+
+        Target at boundary epoch t_b:
+            p_u(xi) = q_{b|b}(xi) * prod_{i in window} ell_i(F_{t_i <- t_b}(xi))
+        Proposal (preserving full node budget N = n_c + n_b with w_c = n_c/N, w_b = n_b/N):
+            g_bal(xi) = w_c * q_coarse^{back}(xi) + w_b * q_{b|b}(xi)
+        Uses a SINGLE unified segmented forward RK4 map & composed STM across the window grid (zero
+        segmented-vs-single-shot mismatch) and full-window reference STM geometry at each observation's
+        exact epoch (preserving rank 6 even when window_records[-1].epoch < coarse_epoch).
+        Note: p_u / g_bal <= (1/w_b) * prod ell_i bounds the UNNORMALIZED importance ratio (preventing
+        coarse-drift proposal zeros); normalized ESS can still drop under stiff 6D likelihood products,
+        so spline projection is skipped cleanly when ess < min_ess_for_projection.
+        """
+        t_b = float(boundary.epoch)
+        t_k = float(coarse_epoch)
+        if not (math.isfinite(t_b) and math.isfinite(t_k)) or t_k < t_b:
+            raise ValueError("coarse_epoch must be finite and >= boundary.epoch")
+        if not math.isfinite(max_substep_sec) or max_substep_sec <= 0.0:
+            raise ValueError("max_substep_sec must be finite and positive")
+        if not window_records:
+            return dict(
+                calibrated_posterior=coarse_posterior,
+                window_states_k=coarse_posterior.transform(self.nodes)[0],
+                target_weights=self.nodes.new_full((len(self.nodes),), 1.0 / len(self.nodes)),
+                base_weights=self.nodes.new_full((len(self.nodes),), 1.0 / len(self.nodes)),
+                ess=float(len(self.nodes)),
+                ess_fraction=1.0,
+                projection_applied=False,
+                valid_node_count=len(self.nodes),
+                boundary_epoch=t_b,
+                target_epoch=t_k,
+            )
+
+        prev_t = t_b
+        prev_idx = boundary.consumed_count
+        for rec in window_records:
+            t_r = float(rec.epoch)
+            if not math.isfinite(t_r) or t_r > t_k or t_r < prev_t:
+                raise ValueError(
+                    "Window observations must have nondecreasing finite epochs in [boundary.epoch, coarse_epoch]"
+                )
+            if rec.arrival_index is not None:
+                if int(rec.arrival_index) <= prev_idx:
+                    raise ValueError(
+                        "Window observation arrival_index must strictly exceed boundary.consumed_count and prior records"
+                    )
+                prev_idx = int(rec.arrival_index)
+            elif t_r <= prev_t:
+                raise ValueError(
+                    "Window observations without arrival_index must have strictly increasing epochs > boundary.epoch"
+                )
+            prev_t = t_r
+
+        # Preserve full node budget N = n_c + n_b (even for odd N) using complementary Sobol slices,
+        # avoiding rank-deficient Cholesky re-whitening on small halves (N = 8..13).
+        n_total = len(self.nodes)
+        n_coarse = n_total // 2
+        n_boundary = n_total - n_coarse
+        w_c = float(n_coarse) / float(n_total)
+        w_b = float(n_boundary) / float(n_total)
+        z_coarse = self.nodes[:n_coarse]
+        z_boundary = self.nodes[n_coarse:]
+
+        x_k_half, _ = coarse_posterior.transform(z_coarse)
+        if t_k > t_b:
+            xi_from_coarse, _ = propagate_si_with_stm(
+                x_k_half, t_b - t_k, compute_stm=False, max_substep_sec=max_substep_sec
+            )
+        else:
+            xi_from_coarse = x_k_half
+        xi_from_boundary, _ = boundary.posterior.transform(z_boundary)
+        xi_all = torch.cat((xi_from_coarse, xi_from_boundary), dim=0)
+
+        # Single unified segmented forward RK4 map & composed STM across t_b -> t_1 -> ... -> t_m -> t_k!
+        curr_states = xi_all
+        curr_t = t_b
+        F_kb = torch.eye(6, device=xi_all.device, dtype=xi_all.dtype).unsqueeze(0).expand(n_total, 6, 6).clone()
+        ll_all = xi_all.new_zeros(n_total)
+        for rec in window_records:
+            dt_step = float(rec.epoch) - curr_t
+            if dt_step > 0.0:
+                curr_states, phi_step = propagate_si_with_stm(
+                    curr_states, dt_step, compute_stm=True, max_substep_sec=max_substep_sec
+                )
+                assert phi_step is not None
+                F_kb = phi_step @ F_kb
+                curr_t = float(rec.epoch)
+            ll_all = ll_all + rec.emission.log_kernel(
+                curr_states, rec.station_state_si.to(curr_states), rec.measured.to(curr_states)
+            )
+        if t_k > curr_t:
+            curr_states, phi_tail = propagate_si_with_stm(
+                curr_states, t_k - curr_t, compute_stm=True, max_substep_sec=max_substep_sec
+            )
+            assert phi_tail is not None
+            F_kb = phi_tail @ F_kb
+        x_k_all = curr_states
+
+        # Pre-softmax finiteness & positive-orientation check on the composed discrete forward map
+        sign_kb, logdet_kb = torch.linalg.slogdet(F_kb)
+        valid_map = (
+            torch.isfinite(xi_all).all(dim=-1)
+            & torch.isfinite(x_k_all).all(dim=-1)
+            & torch.isfinite(F_kb).all(dim=(-2, -1))
+            & (sign_kb > 0)
+            & torch.isfinite(logdet_kb)
+            & torch.isfinite(ll_all)
+        )
+        if not bool(valid_map.any()):
+            raise FloatingPointError("No valid finite forward trajectories in left-boundary window calibration")
+
+        safe_xk = torch.where(valid_map.unsqueeze(-1), x_k_all, coarse_posterior.center)
+        safe_xi = torch.where(valid_map.unsqueeze(-1), xi_all, boundary.posterior.center)
+        log_q_coarse_raw = coarse_posterior.log_prob(safe_xk) + torch.where(
+            valid_map, logdet_kb, torch.zeros_like(logdet_kb)
+        )
+        log_q_coarse_at_b = torch.where(
+            valid_map & torch.isfinite(log_q_coarse_raw),
+            log_q_coarse_raw,
+            torch.full_like(log_q_coarse_raw, -torch.inf),
+        )
+        log_q_boundary_raw = boundary.posterior.log_prob(safe_xi)
+        log_q_boundary = torch.where(
+            valid_map & torch.isfinite(log_q_boundary_raw),
+            log_q_boundary_raw,
+            torch.full_like(log_q_boundary_raw, -torch.inf),
+        )
+        log_g_mix = torch.logaddexp(
+            math.log(w_c) + log_q_coarse_at_b,
+            math.log(w_b) + log_q_boundary,
+        )
+        mix_valid = valid_map & torch.isfinite(log_g_mix)
+        if not bool(mix_valid.any()):
+            raise FloatingPointError("Zero finite mixture support in left-boundary window calibration")
+
+        log_w_target = torch.where(
+            mix_valid & torch.isfinite(log_q_boundary),
+            log_q_boundary + ll_all - log_g_mix,
+            torch.full_like(log_g_mix, -torch.inf),
+        )
+        log_w_base = torch.where(
+            mix_valid & torch.isfinite(log_q_coarse_at_b),
+            log_q_coarse_at_b - log_g_mix,
+            torch.full_like(log_g_mix, -torch.inf),
+        )
+        if not bool(torch.isfinite(log_w_target).any() & torch.isfinite(log_w_base).any()):
+            raise FloatingPointError("Zero finite target or base weight in left-boundary window calibration")
+
+        target_weights = log_w_target.softmax(0)
+        base_weights = log_w_base.softmax(0)
+        ess = float(1.0 / target_weights.square().sum())
+        ess_fraction = ess / float(n_total)
+
+        calibrated = coarse_posterior
+        projection_applied = False
+        if (
+            project_to_spline
+            and self.estimator != "qr"
+            and coarse_posterior.ray_prior is None
+            and ess >= float(min_ess_for_projection)
+        ):
+            # Full-window reference STM geometry pulled back cleanly to coarse_epoch (rank 6, exact epochs!)
+            scale = coarse_posterior.scale
+            ref_x = coarse_posterior.center
+            ref_t = t_k
+            phi_ref_scaled = torch.eye(6, device=ref_x.device, dtype=ref_x.dtype)
+            g_sum = ref_x.new_zeros(6)
+            d_sum = ref_x.new_zeros(6)
+            b_sq_sum = ref_x.new_zeros(())
+            B_sq_sum = ref_x.new_zeros(())
+            for rec in reversed(window_records):
+                dt_back = float(rec.epoch) - ref_t
+                if dt_back < 0.0:
+                    ref_x, phi_seg = propagate_si_with_stm(
+                        ref_x, dt_back, compute_stm=True, max_substep_sec=max_substep_sec
+                    )
+                    assert phi_seg is not None
+                    phi_seg_scaled = phi_seg * scale[None, :] / scale[:, None]
+                    phi_ref_scaled = phi_seg_scaled @ phi_ref_scaled
+                    ref_t = float(rec.epoch)
+                ref_at_i = WarpedOrbitPosterior(
+                    ref_x,
+                    phi_ref_scaled @ coarse_posterior.root,
+                    coarse_posterior.shape,
+                    coarse_posterior.warp,
+                )
+                H_i, b_i = rec.emission.reference_rows(
+                    ref_at_i,
+                    rec.station_state_si.to(ref_x),
+                    rec.measured.to(ref_x),
+                )
+                B_i = H_i @ ref_at_i.root
+                g_sum = g_sum + B_i.T @ b_i
+                d_sum = d_sum + B_i.square().sum(0)
+                b_sq_sum = b_sq_sum + b_i.square().sum()
+                B_sq_sum = B_sq_sum + B_i.square().sum()
+
+            geometry = torch.cat(
+                (g_sum, d_sum, b_sq_sum.sqrt().reshape(1), B_sq_sum.sqrt().reshape(1))
+            )
+            chart_k = coarse_posterior.standardize(safe_xk)
+            last_rec = window_records[-1]
+            ray = F.normalize(
+                coarse_posterior.center[:3] - last_rec.station_state_si[:3].to(coarse_posterior.center),
+                dim=0,
+            )
+            ordering = F.normalize(coarse_posterior.root[:3].T @ ray, dim=0)
+            calibrated, _ = self._project(
+                coarse_posterior, chart_k, chart_k, base_weights, target_weights, geometry, ordering, False
+            )
+            projection_applied = True
+
+        return dict(
+            calibrated_posterior=calibrated,
+            window_states_k=x_k_all,
+            target_weights=target_weights,
+            base_weights=base_weights,
+            ess=ess,
+            ess_fraction=ess_fraction,
+            projection_applied=projection_applied,
+            valid_node_count=int(mix_valid.sum().item()),
+            boundary_epoch=t_b,
+            target_epoch=t_k,
+        )
+
     def _advance(self, state, now, raw, station, station_id, reliable, *, truth=None):
         dt = now - state.epoch
+        if (
+            state.initial_obs_ray is not None
+            and state.initial_obs_epoch is not None
+            and dt == 0.0
+            and abs(now - state.initial_obs_epoch) == 0.0
+            and torch.allclose(F.normalize(raw, dim=0), state.initial_obs_ray.to(raw), atol=1.0e-12, rtol=0.0)
+        ):
+            raise ValueError(
+                "The initial LOS ray used by start_track_from_ray was already consumed at this epoch"
+            )
         learning = truth is not None
         # Sample one residual stage per frame for CFM; all stages still execute.
         selected = int(torch.randint(self.steps + 1, ()).item()) if learning else -1
@@ -526,6 +1079,8 @@ class PPCOrbitFilter(FrameOrbitFilter):
             angular_covariance=sigma**2 * R,
             observation_nll=obs_nll,
             distribution=law,
+            emission=emission,
+            measured=measured,
             los_cone90_rad=cone,
             los_error_rad=error,
         )
