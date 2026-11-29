@@ -262,6 +262,32 @@ class TestPPCSmoothingCalibrationAndRayPrior(unittest.TestCase):
         self.assertEqual(cal_het["target_epoch"], t_future)
         self.assertTrue(bool(torch.isfinite(cal_het["target_weights"]).all()))
         self.assertTrue(bool(torch.isfinite(cal_het["calibrated_posterior"].center).all()))
+        self.assertEqual(tuple(cal_het["valid_node_mask"].shape), (64,))
+
+        # 3) Zero-weight non-finite node protection: weights @ window_states_k must stay finite (no 0 * NaN)!
+        m8 = PPCOrbitFilter(steps=2, sensor_samples=2, nodes=8).eval()
+        tr8 = m8.start_track(rec["initial_state_si"], 0.0, initial_station_si=rec["station_states_si"][0], seed=11)
+        m8.step(tr8, float(rec["times_sec"][0]), rec["observed_los"][0], rec["station_states_si"][0])
+        bnd8 = m8.snapshot_window_boundary(tr8)
+        o8 = m8.step(tr8, float(rec["times_sec"][1]), rec["observed_los"][1], rec["station_states_si"][1])
+        w8 = WindowObservationRecord(
+            epoch=float(rec["times_sec"][1]),
+            station_state_si=rec["station_states_si"][1],
+            emission=o8["emission"],
+            measured=o8["measured"],
+            arrival_index=tr8.count,
+        )
+        orig_nodes = m8.nodes.clone()
+        try:
+            m8.nodes[0, 0] = float("nan")
+            cal_nan = m8.calibrate_window_from_boundary(bnd8, tr8.posterior, tr8.epoch, [w8])
+        finally:
+            m8.nodes.copy_(orig_nodes)
+        self.assertEqual(cal_nan["valid_node_count"], 7)
+        self.assertFalse(bool(cal_nan["valid_node_mask"][0]))
+        self.assertEqual(float(cal_nan["target_weights"][0]), 0.0)
+        mean_cal = cal_nan["target_weights"] @ cal_nan["window_states_k"]
+        self.assertTrue(bool(torch.isfinite(mean_cal).all()))
 
     def test_strict_checkpoint_backward_compatibility(self) -> None:
         ckpt_path = Path(__file__).resolve().parents[2] / "outputs/research_codex/ppc_validation/seed17_range_slice.pt"

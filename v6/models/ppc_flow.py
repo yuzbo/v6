@@ -809,6 +809,7 @@ class PPCOrbitFilter(FrameOrbitFilter):
             return dict(
                 calibrated_posterior=coarse_posterior,
                 window_states_k=coarse_posterior.transform(self.nodes)[0],
+                valid_node_mask=torch.ones(len(self.nodes), device=self.nodes.device, dtype=torch.bool),
                 target_weights=self.nodes.new_full((len(self.nodes),), 1.0 / len(self.nodes)),
                 base_weights=self.nodes.new_full((len(self.nodes),), 1.0 / len(self.nodes)),
                 ess=float(len(self.nodes)),
@@ -1000,7 +1001,8 @@ class PPCOrbitFilter(FrameOrbitFilter):
 
         return dict(
             calibrated_posterior=calibrated,
-            window_states_k=x_k_all,
+            window_states_k=safe_xk,
+            valid_node_mask=mix_valid,
             target_weights=target_weights,
             base_weights=base_weights,
             ess=ess,
